@@ -27,6 +27,13 @@ export {
   type WorktreeObservation,
 } from './audit.ts'
 export {
+  reclaimExpired,
+  type ReclaimDecision,
+  type ReclaimOptions,
+  type ReclaimOutcome,
+  type ReclaimReport,
+} from './reclaim.ts'
+export {
   WORKSPACE_CONFIG_KEY,
   WORKSPACE_PLUGIN_ID,
   WORKSPACE_CONFIG_WARNING_EVENT,

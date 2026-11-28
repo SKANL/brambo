@@ -102,6 +102,7 @@ export const USAGE = [
   '       brambo status',
   '       brambo workspace remove [<id>]',
   '       brambo workspace audit [--ttl-hours <n>]',
+  '       brambo workspace reclaim [--ttl-hours <n>] [--apply]',
   '       brambo remediate <adopt|release|repair|discard> [--executor <id>] [--entry <id>] [--apply]',
   '       brambo project remediate <adopt|release|repair|discard> [directory] [--executor <id>] [--entry <id>] [--apply]',
   `       brambo swap <${SWAP_NOUNS.join('|')}> <id>`,
@@ -200,6 +201,15 @@ export const USAGE = [
   '              A directory that is gone is reported as absent and is never reclaimable, because a',
   '              missing tree proves nothing about where its commit went.',
   '              --ttl-hours <n>  Lease window used for the verdict; defaults to 24.',
+  'workspace reclaim Describes and, with --apply, removes every worktree whose lease lapsed AND whose',
+  '              git state is safe: no dirty path, no unpushed commit, a commit some remote-tracking',
+  '              ref contains. Without --apply it removes nothing and prints the same outcomes as',
+  '              would-remove, the way remediate does. The removal then re-reads git itself and',
+  '              refuses a tree that changed since the audit, so a turn that wrote in between is',
+  '              caught rather than trusted from a stale read. Nothing is forced: an unobservable',
+  '              directory and a refused removal are reported and left alone.',
+  '              --ttl-hours <n>  Lease window used for the verdict; defaults to 24.',
+  '              --apply  Perform the removals. Without it the same call only describes them.',
   'remediate     Leaves ONE state doctor reported, named by the user. Describes and writes nothing',
   '              unless --apply is given; nothing is ever remediated automatically or in bulk.',
   "  adopt    Brambo claims what is at its own location, exactly as it is. No vendor byte is written;",
@@ -712,6 +722,72 @@ function usageOutcome(
 }
 
 /**
+ * The whole of what `brambo workspace reclaim` is: parse two flags, ask the
+ * session package which worktrees qualify, print what it did.
+ *
+ * Destructive only behind `--apply`, and even then the capability refuses
+ * independently: it re-reads git at removal time, so the CLI cannot talk it into
+ * removing a tree that changed after the audit. The CLI never passes a force and
+ * has no flag for one.
+ */
+async function runWorkspaceReclaim(
+  tokens: readonly string[],
+  out: (line: string) => void,
+  err: (line: string) => void,
+  options: RunCommandOptions,
+): Promise<number> {
+  let ttlHours = 24
+  let apply = false
+  const rest = [...tokens]
+  while (rest.length > 0) {
+    const token = rest.shift() as string
+    if (token === '--apply') {
+      apply = true
+      continue
+    }
+    if (token === '--ttl-hours' || token.startsWith('--ttl-hours=')) {
+      const raw = token.includes('=') ? token.slice(token.indexOf('=') + 1) : rest.shift()
+      const parsed = Number(raw)
+      if (raw === undefined || !Number.isInteger(parsed) || parsed <= 0) {
+        err('brambo workspace reclaim needs --ttl-hours <positive integer>')
+        err(DEFAULT_USAGE)
+        return 2
+      }
+      ttlHours = parsed
+      continue
+    }
+    err(`brambo workspace reclaim does not take '${token}'`)
+    err(DEFAULT_USAGE)
+    return 2
+  }
+
+  const { reclaimExpired, worktreeStateDir } = await import('@brambodev/session/cli')
+  const stateDir = worktreeStateDir(options.cwd ?? process.cwd())
+  try {
+    const report = await reclaimExpired(stateDir, {
+      ttlMs: ttlHours * 60 * 60 * 1000,
+      now: Date.now(),
+      apply,
+    })
+    out(
+      JSON.stringify(
+        { stateDir, ttlHours, apply, outcomes: report.outcomes, plan: report.plan },
+        null,
+        2,
+      ),
+    )
+    // A refusal is a real failure of the pass and is never hidden behind a 0: the
+    // caller asked for removals and did not get all of them.
+    return report.outcomes.some((outcome) => outcome.decision === 'refused') ? 1 : 0
+  } catch (error) {
+    err(
+      `brambo workspace reclaim failed: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return 1
+  }
+}
+
+/**
  * The whole of what `brambo workspace audit` is: parse one optional flag, ask the
  * session package for the audit, print it.
  *
@@ -817,11 +893,12 @@ async function runWorkspace(
     return 0
   }
   if (tokens[0] === 'audit') return runWorkspaceAudit(tokens.slice(1), out, err, options)
+  if (tokens[0] === 'reclaim') return runWorkspaceReclaim(tokens.slice(1), out, err, options)
   if (tokens[0] !== 'remove') {
     err(
       tokens[0] === undefined
-        ? 'brambo workspace needs a noun: remove, audit'
-        : `brambo workspace has no '${tokens[0]}' noun; it has: remove, audit`,
+        ? 'brambo workspace needs a noun: remove, audit, reclaim'
+        : `brambo workspace has no '${tokens[0]}' noun; it has: remove, audit, reclaim`,
     )
     err(DEFAULT_USAGE)
     return 2
