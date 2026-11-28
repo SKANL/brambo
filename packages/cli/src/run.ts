@@ -101,6 +101,10 @@ export const USAGE = [
   '       brambo project doctor [directory]',
   '       brambo status',
   '       brambo workspace remove [<id>]',
+  '       brambo workspace audit [--ttl-hours <n>]',
+  '       brambo workspace reclaim [--ttl-hours <n>] [--apply]',
+  '       brambo workspace capacity [--need-bytes <n>] [--reserve-floor-bytes <n>] [--reserved-bytes <n>]',
+  '       brambo workspace discover [--root <path>]... [--max-depth <n>] [--measure]',
   '       brambo remediate <adopt|release|repair|discard> [--executor <id>] [--entry <id>] [--apply]',
   '       brambo project remediate <adopt|release|repair|discard> [directory] [--executor <id>] [--entry <id>] [--apply]',
   `       brambo swap <${SWAP_NOUNS.join('|')}> <id>`,
@@ -190,6 +194,44 @@ export const USAGE = [
   '              one silently and the work would be reachable from nothing. There is no override:',
   '              a user who wants to destroy unreachable work has git for that. A removed id is',
   '              retired for good and is never issued to another workspace.',
+  'workspace audit   Reports what every worktree brambo owns costs and whether its lease lapsed.',
+  '              Read only: it fetches nothing, writes nothing and removes nothing. Each entry carries',
+  '              gits own observation (dirty paths, unpushed commits, whether a remote-tracking ref',
+  '              contains the commit), the measurement with hardlinks charged their share, and the',
+  '              lease verdict. The plan splits what is safe to reclaim now from what needs a human,',
+  '              and only a lapsed lease on a clean remotely anchored tree lands in the first half.',
+  '              A directory that is gone is reported as absent and is never reclaimable, because a',
+  '              missing tree proves nothing about where its commit went.',
+  '              --ttl-hours <n>  Lease window used for the verdict; defaults to 24.',
+  'workspace reclaim Describes and, with --apply, removes every worktree whose lease lapsed AND whose',
+  '              git state is safe: no dirty path, no unpushed commit, a commit some remote-tracking',
+  '              ref contains. Without --apply it removes nothing and prints the same outcomes as',
+  '              would-remove, the way remediate does. The removal then re-reads git itself and',
+  '              refuses a tree that changed since the audit, so a turn that wrote in between is',
+  '              caught rather than trusted from a stale read. Nothing is forced: an unobservable',
+  '              directory and a refused removal are reported and left alone.',
+  '              --ttl-hours <n>  Lease window used for the verdict; defaults to 24.',
+  '              --apply  Perform the removals. Without it the same call only describes them.',
+  'workspace capacity Reports the volume the project state lives on and, when --need-bytes is given,',
+  '              whether that much work may start without eating the reserve floor. Admission is',
+  '              decided from numbers: free bytes minus bytes already promised minus the request,',
+  '              compared against the floor that must SURVIVE the work. A denial is an answer rather',
+  '              than a failure: the call exits 0 with kind deny and the shortfall in bytes. An absent',
+  '              volume exits 1, because there is nothing to decide about.',
+  '              --need-bytes <n>  Bytes the work is expected to occupy.',
+  '              --reserve-floor-bytes <n>  Headroom that must remain after granting it. Default 0.',
+  '              --reserved-bytes <n>  Bytes already promised to work in flight. Default 0.',
+  'workspace discover Reports every git worktree under the given roots, WHOEVER created it, and says',
+  '              whether brambo holds an ownership record for it. This is the verb that sees the',
+  '              machine: leases and reclaim only govern what brambo made, and verified on the host',
+  '              that motivated them, every worktree there was created by something else.',
+  '              Attribution comes from git rev-parse --git-common-dir, never from a directory name.',
+  '              A foreign worktree is reported and never a reclaim candidate: removal without a',
+  '              record is removal without consent. Read only; it writes nothing.',
+  '              --root <path>  A tree to search. Repeatable; defaults to the current directory.',
+  '              --max-depth <n>  How far below each root to look. Defaults to 3.',
+  '              --measure  Also scan each tree for its unique bytes. Off by default because a',
+  '              scan costs seconds per worktree, measured at about four for 110 thousand files.',
   'remediate     Leaves ONE state doctor reported, named by the user. Describes and writes nothing',
   '              unless --apply is given; nothing is ever remediated automatically or in bulk.',
   "  adopt    Brambo claims what is at its own location, exactly as it is. No vendor byte is written;",
@@ -702,6 +744,317 @@ function usageOutcome(
 }
 
 /**
+ * The whole of what `brambo workspace discover` is: pick roots, ask the session
+ * package what is out there, print it.
+ *
+ * The one verb that does not start from brambo's ledger, and the reason is
+ * measured rather than argued: on the machine that motivated the reclaim work,
+ * every worktree was created by something else, so a ledger-first report said
+ * "nothing to report". It still writes nothing and still removes nothing.
+ */
+async function runWorkspaceDiscover(
+  tokens: readonly string[],
+  out: (line: string) => void,
+  err: (line: string) => void,
+  options: RunCommandOptions,
+): Promise<number> {
+  const roots: string[] = []
+  let maxDepth = 3
+  let measure = false
+  const rest = [...tokens]
+  while (rest.length > 0) {
+    const token = rest.shift() as string
+    if (token === '--measure') {
+      measure = true
+      continue
+    }
+    if (token === '--root' || token.startsWith('--root=')) {
+      const raw = token.includes('=') ? token.slice(token.indexOf('=') + 1) : rest.shift()
+      if (raw === undefined || raw === '') {
+        err('brambo workspace discover needs --root <path>')
+        err(DEFAULT_USAGE)
+        return 2
+      }
+      roots.push(raw)
+      continue
+    }
+    if (token === '--max-depth' || token.startsWith('--max-depth=')) {
+      const raw = token.includes('=') ? token.slice(token.indexOf('=') + 1) : rest.shift()
+      const parsed = Number(raw)
+      if (raw === undefined || !Number.isInteger(parsed) || parsed < 0) {
+        err('brambo workspace discover needs --max-depth <non-negative integer>')
+        err(DEFAULT_USAGE)
+        return 2
+      }
+      maxDepth = parsed
+      continue
+    }
+    err(`brambo workspace discover does not take '${token}'`)
+    err(DEFAULT_USAGE)
+    return 2
+  }
+
+  const { discoverWorktrees, ownedWorktreePaths, worktreeStateDir } = await import(
+    '@brambodev/session/cli'
+  )
+  const stateDir = worktreeStateDir(options.cwd ?? process.cwd())
+  const searchRoots = roots.length > 0 ? roots : [options.cwd ?? process.cwd()]
+  try {
+    const knownPaths = await ownedWorktreePaths(stateDir)
+    const result = await discoverWorktrees(searchRoots, { maxDepth, knownPaths, measure })
+    out(
+      JSON.stringify(
+        {
+          roots: searchRoots,
+          maxDepth,
+          measure,
+          worktrees: result.worktrees,
+          skipped: result.skipped,
+        },
+        null,
+        2,
+      ),
+    )
+    return 0
+  } catch (error) {
+    err(
+      `brambo workspace discover failed: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return 1
+  }
+}
+
+/**
+ * The whole of what `brambo workspace capacity` is: read one volume, and answer
+ * one admission question if it was asked.
+ *
+ * A DENIAL IS AN ANSWER, so it exits 0. The caller asked whether work may start;
+ * "no, by this many bytes" is a successful answer, and turning it into a non-zero
+ * exit would make a scheduled job look broken when it is merely full. An ABSENT
+ * volume is the different case: there is nothing to decide about, and that exits 1.
+ */
+async function runWorkspaceCapacity(
+  tokens: readonly string[],
+  out: (line: string) => void,
+  err: (line: string) => void,
+  options: RunCommandOptions,
+): Promise<number> {
+  const known: Record<string, string> = {
+    '--need-bytes': 'need',
+    '--reserve-floor-bytes': 'floor',
+    '--reserved-bytes': 'reserved',
+  }
+  const values: Record<string, number | undefined> = { need: undefined, floor: 0, reserved: 0 }
+  const rest = [...tokens]
+  while (rest.length > 0) {
+    const token = rest.shift() as string
+    const flag = token.includes('=') ? token.slice(0, token.indexOf('=')) : token
+    const key = known[flag]
+    if (key === undefined) {
+      err(`brambo workspace capacity does not take '${token}'`)
+      err(DEFAULT_USAGE)
+      return 2
+    }
+    const raw = token.includes('=') ? token.slice(token.indexOf('=') + 1) : rest.shift()
+    const parsed = Number(raw)
+    if (raw === undefined || !Number.isInteger(parsed) || parsed < 0) {
+      err(`brambo workspace capacity needs ${flag} <non-negative integer>`)
+      err(DEFAULT_USAGE)
+      return 2
+    }
+    values[key] = parsed
+  }
+
+  const { decideAdmission, observeDiskCapacity, worktreeStateDir } = await import(
+    '@brambodev/session/cli'
+  )
+  const stateDir = worktreeStateDir(options.cwd ?? process.cwd())
+  // A store nothing has written to yet does not exist, and that is the ordinary
+  // first-run state rather than a failure: the question is about the VOLUME, so
+  // the project directory answers it just as well and is on the same volume.
+  let measuredPath = stateDir
+  let capacity = await observeDiskCapacity(stateDir)
+  if (capacity.kind === 'absent') {
+    measuredPath = options.cwd ?? process.cwd()
+    capacity = await observeDiskCapacity(measuredPath)
+  }
+  if (capacity.kind === 'absent') {
+    err(`brambo workspace capacity found no volume at '${measuredPath}'`)
+    return 1
+  }
+
+  const need = values['need']
+  const request =
+    need === undefined
+      ? undefined
+      : {
+          requiredBytes: need,
+          reserveFloorBytes: values['floor'] ?? 0,
+          reservedBytes: values['reserved'] ?? 0,
+        }
+  out(
+    JSON.stringify(
+      {
+        stateDir,
+        measuredPath,
+        capacity,
+        ...(request === undefined
+          ? {}
+          : {
+              request,
+              decision: decideAdmission(
+                { freeBytes: capacity.freeBytes, reservedBytes: request.reservedBytes },
+                request,
+              ),
+            }),
+      },
+      null,
+      2,
+    ),
+  )
+  return 0
+}
+
+/**
+ * The whole of what `brambo workspace reclaim` is: parse two flags, ask the
+ * session package which worktrees qualify, print what it did.
+ *
+ * Destructive only behind `--apply`, and even then the capability refuses
+ * independently: it re-reads git at removal time, so the CLI cannot talk it into
+ * removing a tree that changed after the audit. The CLI never passes a force and
+ * has no flag for one.
+ */
+async function runWorkspaceReclaim(
+  tokens: readonly string[],
+  out: (line: string) => void,
+  err: (line: string) => void,
+  options: RunCommandOptions,
+): Promise<number> {
+  let ttlHours = 24
+  let apply = false
+  const rest = [...tokens]
+  while (rest.length > 0) {
+    const token = rest.shift() as string
+    if (token === '--apply') {
+      apply = true
+      continue
+    }
+    if (token === '--ttl-hours' || token.startsWith('--ttl-hours=')) {
+      const raw = token.includes('=') ? token.slice(token.indexOf('=') + 1) : rest.shift()
+      const parsed = Number(raw)
+      if (raw === undefined || !Number.isInteger(parsed) || parsed <= 0) {
+        err('brambo workspace reclaim needs --ttl-hours <positive integer>')
+        err(DEFAULT_USAGE)
+        return 2
+      }
+      ttlHours = parsed
+      continue
+    }
+    err(`brambo workspace reclaim does not take '${token}'`)
+    err(DEFAULT_USAGE)
+    return 2
+  }
+
+  const { reclaimExpired, worktreeStateDir } = await import('@brambodev/session/cli')
+  const stateDir = worktreeStateDir(options.cwd ?? process.cwd())
+  try {
+    const report = await reclaimExpired(stateDir, {
+      ttlMs: ttlHours * 60 * 60 * 1000,
+      now: Date.now(),
+      apply,
+    })
+    out(
+      JSON.stringify(
+        { stateDir, ttlHours, apply, outcomes: report.outcomes, plan: report.plan },
+        null,
+        2,
+      ),
+    )
+    // A refusal is a real failure of the pass and is never hidden behind a 0: the
+    // caller asked for removals and did not get all of them.
+    return report.outcomes.some((outcome) => outcome.decision === 'refused') ? 1 : 0
+  } catch (error) {
+    err(
+      `brambo workspace reclaim failed: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return 1
+  }
+}
+
+/**
+ * The whole of what `brambo workspace audit` is: parse one optional flag, ask the
+ * session package for the audit, print it.
+ *
+ * Read only by construction. The CLI measures nothing, classifies nothing and
+ * removes nothing; every number and every verdict comes from the capability, so
+ * this verb cannot drift from what the SDK's own tests pin. The lease window is
+ * an ARGUMENT rather than a constant here because "how stale is stale" is a
+ * policy the caller owns, and a default spelled in two places is a default that
+ * disagrees with itself.
+ */
+async function runWorkspaceAudit(
+  tokens: readonly string[],
+  out: (line: string) => void,
+  err: (line: string) => void,
+  options: RunCommandOptions,
+): Promise<number> {
+  let ttlHours = 24
+  const rest = [...tokens]
+  while (rest.length > 0) {
+    const token = rest.shift() as string
+    if (token === '--ttl-hours' || token.startsWith('--ttl-hours=')) {
+      const raw = token.includes('=') ? token.slice(token.indexOf('=') + 1) : rest.shift()
+      const parsed = Number(raw)
+      if (raw === undefined || !Number.isInteger(parsed) || parsed <= 0) {
+        err('brambo workspace audit needs --ttl-hours <positive integer>')
+        err(DEFAULT_USAGE)
+        return 2
+      }
+      ttlHours = parsed
+      continue
+    }
+    err(`brambo workspace audit does not take '${token}'`)
+    err(DEFAULT_USAGE)
+    return 2
+  }
+
+  const { auditWorktrees, worktreeStateDir } = await import('@brambodev/session/cli')
+  const stateDir = worktreeStateDir(options.cwd ?? process.cwd())
+  try {
+    const audit = await auditWorktrees(stateDir, { ttlMs: ttlHours * 60 * 60 * 1000, now: Date.now() })
+    out(
+      JSON.stringify(
+        {
+          stateDir,
+          ttlHours,
+          entries: audit.entries.map((entry) => ({
+            id: entry.record.id,
+            identity: entry.identity,
+            path: entry.record.path,
+            repositoryPath: entry.record.repoPath,
+            createdAt: entry.record.createdAt,
+            lastSeenAt: entry.record.lastSeenAt ?? null,
+            expiry: entry.expiry,
+            classification: entry.classification,
+            observation: entry.observation,
+            measurement: entry.measurement,
+          })),
+          plan: audit.plan,
+        },
+        null,
+        2,
+      ),
+    )
+    return 0
+  } catch (error) {
+    err(
+      `brambo workspace audit failed: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return 1
+  }
+}
+
+/**
  * The whole of what `brambo workspace remove` is: reject bad argv, call the two
  * workspace capabilities in `@brambodev/session`, print what they did, map it to an
  * exit code. Every fact printed is a capability's — the CLI removes nothing,
@@ -733,11 +1086,15 @@ async function runWorkspace(
     out(USAGE)
     return 0
   }
+  if (tokens[0] === 'audit') return runWorkspaceAudit(tokens.slice(1), out, err, options)
+  if (tokens[0] === 'reclaim') return runWorkspaceReclaim(tokens.slice(1), out, err, options)
+  if (tokens[0] === 'capacity') return runWorkspaceCapacity(tokens.slice(1), out, err, options)
+  if (tokens[0] === 'discover') return runWorkspaceDiscover(tokens.slice(1), out, err, options)
   if (tokens[0] !== 'remove') {
     err(
       tokens[0] === undefined
-        ? 'brambo workspace needs a noun: remove'
-        : `brambo workspace has no '${tokens[0]}' noun; it has: remove`,
+        ? 'brambo workspace needs a noun: remove, audit, reclaim, capacity, discover'
+        : `brambo workspace has no '${tokens[0]}' noun; it has: remove, audit, reclaim, capacity, discover`,
     )
     err(DEFAULT_USAGE)
     return 2

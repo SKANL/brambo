@@ -742,6 +742,7 @@ describe.skipIf(OPT_OUT)('a project OUTSIDE the workspace that installed the pac
       '@brambodev/kernel': WORKSPACE_VERSION,
       '@brambodev/orchestration': WORKSPACE_VERSION,
       '@brambodev/provenance': WORKSPACE_VERSION,
+      '@brambodev/resources': WORKSPACE_VERSION,
       '@brambodev/sandbox': WORKSPACE_VERSION,
       '@brambodev/workspace-git-worktree': WORKSPACE_VERSION,
       '@brambodev/workspace-local': WORKSPACE_VERSION,
@@ -1089,6 +1090,7 @@ describe('what a consumer gets when they bundle the published packages', () => {
     projection: 'throws:Cannot find module',
     provenance: 'runs:9',
     registry: 'throws:Cannot find module',
+    resources: 'runs:7',
     'runtime-local': 'runs:3',
     'workflow-coordinator': 'runs:2',
     'workflow-remote': 'runs:3',
@@ -1098,7 +1100,7 @@ describe('what a consumer gets when they bundle the published packages', () => {
     'sandbox-local': 'runs:4',
     'sandbox-remote': 'runs:1',
     session: 'runs:31',
-    'workspace-git-worktree': 'runs:9',
+    'workspace-git-worktree': 'runs:17',
     'workspace-local': 'runs:9',
   }
 

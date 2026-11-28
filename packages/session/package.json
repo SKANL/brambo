@@ -51,6 +51,7 @@
     "@brambodev/kernel": "workspace:*",
     "@brambodev/orchestration": "workspace:*",
     "@brambodev/provenance": "workspace:*",
+    "@brambodev/resources": "workspace:*",
     "@brambodev/sandbox": "workspace:*",
     "@brambodev/workspace-git-worktree": "workspace:*",
     "@brambodev/workspace-local": "workspace:*"

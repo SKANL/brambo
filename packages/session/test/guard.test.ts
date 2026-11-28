@@ -57,6 +57,7 @@ describe('@brambodev/session dependency direction (AD-2)', () => {
       '@brambodev/kernel',
       '@brambodev/orchestration',
       '@brambodev/provenance',
+      '@brambodev/resources',
       '@brambodev/sandbox',
       '@brambodev/workspace-git-worktree',
       '@brambodev/workspace-local',
