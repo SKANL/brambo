@@ -103,6 +103,7 @@ export const USAGE = [
   '       brambo workspace remove [<id>]',
   '       brambo workspace audit [--ttl-hours <n>]',
   '       brambo workspace reclaim [--ttl-hours <n>] [--apply]',
+  '       brambo workspace capacity [--need-bytes <n>] [--reserve-floor-bytes <n>] [--reserved-bytes <n>]',
   '       brambo remediate <adopt|release|repair|discard> [--executor <id>] [--entry <id>] [--apply]',
   '       brambo project remediate <adopt|release|repair|discard> [directory] [--executor <id>] [--entry <id>] [--apply]',
   `       brambo swap <${SWAP_NOUNS.join('|')}> <id>`,
@@ -210,6 +211,15 @@ export const USAGE = [
   '              directory and a refused removal are reported and left alone.',
   '              --ttl-hours <n>  Lease window used for the verdict; defaults to 24.',
   '              --apply  Perform the removals. Without it the same call only describes them.',
+  'workspace capacity Reports the volume the project state lives on and, when --need-bytes is given,',
+  '              whether that much work may start without eating the reserve floor. Admission is',
+  '              decided from numbers: free bytes minus bytes already promised minus the request,',
+  '              compared against the floor that must SURVIVE the work. A denial is an answer rather',
+  '              than a failure: the call exits 0 with kind deny and the shortfall in bytes. An absent',
+  '              volume exits 1, because there is nothing to decide about.',
+  '              --need-bytes <n>  Bytes the work is expected to occupy.',
+  '              --reserve-floor-bytes <n>  Headroom that must remain after granting it. Default 0.',
+  '              --reserved-bytes <n>  Bytes already promised to work in flight. Default 0.',
   'remediate     Leaves ONE state doctor reported, named by the user. Describes and writes nothing',
   '              unless --apply is given; nothing is ever remediated automatically or in bulk.',
   "  adopt    Brambo claims what is at its own location, exactly as it is. No vendor byte is written;",
@@ -722,6 +732,97 @@ function usageOutcome(
 }
 
 /**
+ * The whole of what `brambo workspace capacity` is: read one volume, and answer
+ * one admission question if it was asked.
+ *
+ * A DENIAL IS AN ANSWER, so it exits 0. The caller asked whether work may start;
+ * "no, by this many bytes" is a successful answer, and turning it into a non-zero
+ * exit would make a scheduled job look broken when it is merely full. An ABSENT
+ * volume is the different case: there is nothing to decide about, and that exits 1.
+ */
+async function runWorkspaceCapacity(
+  tokens: readonly string[],
+  out: (line: string) => void,
+  err: (line: string) => void,
+  options: RunCommandOptions,
+): Promise<number> {
+  const known: Record<string, string> = {
+    '--need-bytes': 'need',
+    '--reserve-floor-bytes': 'floor',
+    '--reserved-bytes': 'reserved',
+  }
+  const values: Record<string, number | undefined> = { need: undefined, floor: 0, reserved: 0 }
+  const rest = [...tokens]
+  while (rest.length > 0) {
+    const token = rest.shift() as string
+    const flag = token.includes('=') ? token.slice(0, token.indexOf('=')) : token
+    const key = known[flag]
+    if (key === undefined) {
+      err(`brambo workspace capacity does not take '${token}'`)
+      err(DEFAULT_USAGE)
+      return 2
+    }
+    const raw = token.includes('=') ? token.slice(token.indexOf('=') + 1) : rest.shift()
+    const parsed = Number(raw)
+    if (raw === undefined || !Number.isInteger(parsed) || parsed < 0) {
+      err(`brambo workspace capacity needs ${flag} <non-negative integer>`)
+      err(DEFAULT_USAGE)
+      return 2
+    }
+    values[key] = parsed
+  }
+
+  const { decideAdmission, observeDiskCapacity, worktreeStateDir } = await import(
+    '@brambodev/session/cli'
+  )
+  const stateDir = worktreeStateDir(options.cwd ?? process.cwd())
+  // A store nothing has written to yet does not exist, and that is the ordinary
+  // first-run state rather than a failure: the question is about the VOLUME, so
+  // the project directory answers it just as well and is on the same volume.
+  let measuredPath = stateDir
+  let capacity = await observeDiskCapacity(stateDir)
+  if (capacity.kind === 'absent') {
+    measuredPath = options.cwd ?? process.cwd()
+    capacity = await observeDiskCapacity(measuredPath)
+  }
+  if (capacity.kind === 'absent') {
+    err(`brambo workspace capacity found no volume at '${measuredPath}'`)
+    return 1
+  }
+
+  const need = values['need']
+  const request =
+    need === undefined
+      ? undefined
+      : {
+          requiredBytes: need,
+          reserveFloorBytes: values['floor'] ?? 0,
+          reservedBytes: values['reserved'] ?? 0,
+        }
+  out(
+    JSON.stringify(
+      {
+        stateDir,
+        measuredPath,
+        capacity,
+        ...(request === undefined
+          ? {}
+          : {
+              request,
+              decision: decideAdmission(
+                { freeBytes: capacity.freeBytes, reservedBytes: request.reservedBytes },
+                request,
+              ),
+            }),
+      },
+      null,
+      2,
+    ),
+  )
+  return 0
+}
+
+/**
  * The whole of what `brambo workspace reclaim` is: parse two flags, ask the
  * session package which worktrees qualify, print what it did.
  *
@@ -894,11 +995,12 @@ async function runWorkspace(
   }
   if (tokens[0] === 'audit') return runWorkspaceAudit(tokens.slice(1), out, err, options)
   if (tokens[0] === 'reclaim') return runWorkspaceReclaim(tokens.slice(1), out, err, options)
+  if (tokens[0] === 'capacity') return runWorkspaceCapacity(tokens.slice(1), out, err, options)
   if (tokens[0] !== 'remove') {
     err(
       tokens[0] === undefined
-        ? 'brambo workspace needs a noun: remove, audit, reclaim'
-        : `brambo workspace has no '${tokens[0]}' noun; it has: remove, audit, reclaim`,
+        ? 'brambo workspace needs a noun: remove, audit, reclaim, capacity'
+        : `brambo workspace has no '${tokens[0]}' noun; it has: remove, audit, reclaim, capacity`,
     )
     err(DEFAULT_USAGE)
     return 2

@@ -12,3 +12,11 @@ export type { ScanAbsence, ScanMeasurement, ScanOutcome } from './scan.ts'
 
 export { buildReclaimPlan } from './plan.ts'
 export type { ReclaimCandidate, ReclaimPlan, ReclaimTotals } from './plan.ts'
+
+export { decideAdmission, observeDiskCapacity } from './capacity.ts'
+export type {
+  AdmissionDecision,
+  AdmissionRequest,
+  CapacitySnapshot,
+  DiskCapacity,
+} from './capacity.ts'

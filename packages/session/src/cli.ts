@@ -23,6 +23,14 @@ export {
   type WorktreeObservation,
 } from '@brambodev/workspace-git-worktree'
 export {
+  decideAdmission,
+  observeDiskCapacity,
+  type AdmissionDecision,
+  type AdmissionRequest,
+  type CapacitySnapshot,
+  type DiskCapacity,
+} from '@brambodev/resources'
+export {
   inspectLocalWorkspaces,
   removeLocalWorkspace,
   type LocalWorkspaceInspection,
