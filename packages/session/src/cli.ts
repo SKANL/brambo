@@ -6,11 +6,16 @@ export { readUsageReports, recordUsageObservation } from './usage.ts'
 export { inspectWorktrees, removeWorktree, type WorktreeInspection, type WorktreeOutcome } from '@brambodev/workspace-git-worktree'
 export {
   auditWorktrees,
+  discoverWorktrees,
   expiryOf,
   expiredWorktrees,
   observeWorktree,
+  ownedWorktreePaths,
   planVerdict,
   reclaimExpired,
+  type DiscoverOptions,
+  type DiscoveredWorktree,
+  type DiscoveryResult,
   type ExpiryOptions,
   type ExpiryVerdict,
   type ObservedWorktree,

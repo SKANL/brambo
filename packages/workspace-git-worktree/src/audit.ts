@@ -55,6 +55,18 @@ export function planVerdict(expiry: ExpiryVerdict, classification: ReclaimVerdic
 }
 
 /**
+ * Every path this store holds an ownership record for.
+ *
+ * Separate from `listRecords` on purpose: discovery needs only the paths, and a
+ * caller that pays for a full measurement to learn three strings is a caller that
+ * stops calling.
+ */
+export async function ownedWorktreePaths(stateDir: string): Promise<string[]> {
+  const records = await new WorktreeLedger(stateDir).listRecords()
+  return records.map((record) => record.path)
+}
+
+/**
  * Reads one checkout's git state. Read-only: no fetch, no worktree mutation.
  *
  * `--not --remotes` and `branch -r --contains` answer with the remote-tracking

@@ -1100,7 +1100,7 @@ describe('what a consumer gets when they bundle the published packages', () => {
     'sandbox-local': 'runs:4',
     'sandbox-remote': 'runs:1',
     session: 'runs:31',
-    'workspace-git-worktree': 'runs:15',
+    'workspace-git-worktree': 'runs:17',
     'workspace-local': 'runs:9',
   }
 

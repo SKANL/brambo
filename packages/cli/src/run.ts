@@ -104,6 +104,7 @@ export const USAGE = [
   '       brambo workspace audit [--ttl-hours <n>]',
   '       brambo workspace reclaim [--ttl-hours <n>] [--apply]',
   '       brambo workspace capacity [--need-bytes <n>] [--reserve-floor-bytes <n>] [--reserved-bytes <n>]',
+  '       brambo workspace discover [--root <path>]... [--max-depth <n>] [--measure]',
   '       brambo remediate <adopt|release|repair|discard> [--executor <id>] [--entry <id>] [--apply]',
   '       brambo project remediate <adopt|release|repair|discard> [directory] [--executor <id>] [--entry <id>] [--apply]',
   `       brambo swap <${SWAP_NOUNS.join('|')}> <id>`,
@@ -220,6 +221,17 @@ export const USAGE = [
   '              --need-bytes <n>  Bytes the work is expected to occupy.',
   '              --reserve-floor-bytes <n>  Headroom that must remain after granting it. Default 0.',
   '              --reserved-bytes <n>  Bytes already promised to work in flight. Default 0.',
+  'workspace discover Reports every git worktree under the given roots, WHOEVER created it, and says',
+  '              whether brambo holds an ownership record for it. This is the verb that sees the',
+  '              machine: leases and reclaim only govern what brambo made, and verified on the host',
+  '              that motivated them, every worktree there was created by something else.',
+  '              Attribution comes from git rev-parse --git-common-dir, never from a directory name.',
+  '              A foreign worktree is reported and never a reclaim candidate: removal without a',
+  '              record is removal without consent. Read only; it writes nothing.',
+  '              --root <path>  A tree to search. Repeatable; defaults to the current directory.',
+  '              --max-depth <n>  How far below each root to look. Defaults to 3.',
+  '              --measure  Also scan each tree for its unique bytes. Off by default because a',
+  '              scan costs seconds per worktree, measured at about four for 110 thousand files.',
   'remediate     Leaves ONE state doctor reported, named by the user. Describes and writes nothing',
   '              unless --apply is given; nothing is ever remediated automatically or in bulk.',
   "  adopt    Brambo claims what is at its own location, exactly as it is. No vendor byte is written;",
@@ -732,6 +744,87 @@ function usageOutcome(
 }
 
 /**
+ * The whole of what `brambo workspace discover` is: pick roots, ask the session
+ * package what is out there, print it.
+ *
+ * The one verb that does not start from brambo's ledger, and the reason is
+ * measured rather than argued: on the machine that motivated the reclaim work,
+ * every worktree was created by something else, so a ledger-first report said
+ * "nothing to report". It still writes nothing and still removes nothing.
+ */
+async function runWorkspaceDiscover(
+  tokens: readonly string[],
+  out: (line: string) => void,
+  err: (line: string) => void,
+  options: RunCommandOptions,
+): Promise<number> {
+  const roots: string[] = []
+  let maxDepth = 3
+  let measure = false
+  const rest = [...tokens]
+  while (rest.length > 0) {
+    const token = rest.shift() as string
+    if (token === '--measure') {
+      measure = true
+      continue
+    }
+    if (token === '--root' || token.startsWith('--root=')) {
+      const raw = token.includes('=') ? token.slice(token.indexOf('=') + 1) : rest.shift()
+      if (raw === undefined || raw === '') {
+        err('brambo workspace discover needs --root <path>')
+        err(DEFAULT_USAGE)
+        return 2
+      }
+      roots.push(raw)
+      continue
+    }
+    if (token === '--max-depth' || token.startsWith('--max-depth=')) {
+      const raw = token.includes('=') ? token.slice(token.indexOf('=') + 1) : rest.shift()
+      const parsed = Number(raw)
+      if (raw === undefined || !Number.isInteger(parsed) || parsed < 0) {
+        err('brambo workspace discover needs --max-depth <non-negative integer>')
+        err(DEFAULT_USAGE)
+        return 2
+      }
+      maxDepth = parsed
+      continue
+    }
+    err(`brambo workspace discover does not take '${token}'`)
+    err(DEFAULT_USAGE)
+    return 2
+  }
+
+  const { discoverWorktrees, ownedWorktreePaths, worktreeStateDir } = await import(
+    '@brambodev/session/cli'
+  )
+  const stateDir = worktreeStateDir(options.cwd ?? process.cwd())
+  const searchRoots = roots.length > 0 ? roots : [options.cwd ?? process.cwd()]
+  try {
+    const knownPaths = await ownedWorktreePaths(stateDir)
+    const result = await discoverWorktrees(searchRoots, { maxDepth, knownPaths, measure })
+    out(
+      JSON.stringify(
+        {
+          roots: searchRoots,
+          maxDepth,
+          measure,
+          worktrees: result.worktrees,
+          skipped: result.skipped,
+        },
+        null,
+        2,
+      ),
+    )
+    return 0
+  } catch (error) {
+    err(
+      `brambo workspace discover failed: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return 1
+  }
+}
+
+/**
  * The whole of what `brambo workspace capacity` is: read one volume, and answer
  * one admission question if it was asked.
  *
@@ -996,11 +1089,12 @@ async function runWorkspace(
   if (tokens[0] === 'audit') return runWorkspaceAudit(tokens.slice(1), out, err, options)
   if (tokens[0] === 'reclaim') return runWorkspaceReclaim(tokens.slice(1), out, err, options)
   if (tokens[0] === 'capacity') return runWorkspaceCapacity(tokens.slice(1), out, err, options)
+  if (tokens[0] === 'discover') return runWorkspaceDiscover(tokens.slice(1), out, err, options)
   if (tokens[0] !== 'remove') {
     err(
       tokens[0] === undefined
-        ? 'brambo workspace needs a noun: remove, audit, reclaim, capacity'
-        : `brambo workspace has no '${tokens[0]}' noun; it has: remove, audit, reclaim, capacity`,
+        ? 'brambo workspace needs a noun: remove, audit, reclaim, capacity, discover'
+        : `brambo workspace has no '${tokens[0]}' noun; it has: remove, audit, reclaim, capacity, discover`,
     )
     err(DEFAULT_USAGE)
     return 2

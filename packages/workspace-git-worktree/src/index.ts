@@ -20,6 +20,7 @@ export {
 export {
   auditWorktrees,
   observeWorktree,
+  ownedWorktreePaths,
   planVerdict,
   type ObservedWorktree,
   type WorktreeAudit,
@@ -33,6 +34,12 @@ export {
   type ReclaimOutcome,
   type ReclaimReport,
 } from './reclaim.ts'
+export {
+  discoverWorktrees,
+  type DiscoveredWorktree,
+  type DiscoverOptions,
+  type DiscoveryResult,
+} from './discover.ts'
 export {
   WORKSPACE_CONFIG_KEY,
   WORKSPACE_PLUGIN_ID,
